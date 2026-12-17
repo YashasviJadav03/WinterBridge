@@ -1,0 +1,27 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+:root {
+  --wb-bg: #F5F7FA;
+  --wb-surface: #FFFFFF;
+  --wb-nav: #14283E;
+  --wb-ink: #182B3A;
+  --wb-primary: #245D9C;
+  --wb-focus: #2563EB;
+  --wb-success: #18794E;
+  --wb-warn-ink: #B45309;
+  --wb-warn-bg: #FEF3C7;
+  --wb-err-ink: #B42318;
+  --wb-err-bg: #FEE4E2;
+}
+
+body {
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background-color: var(--wb-bg);
+  color: var(--wb-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--wb-focus);
+  outline-offset: 2px;
+}
