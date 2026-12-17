@@ -153,8 +153,8 @@ def main() -> int:
     )
 
     plan = _wait_plan_ready(api_url, coord_tok)
-    row1 = next(r for r in plan["rows"] if r["centerId"] == cid and r["shelterId"] == s1)
-    row2 = next(r for r in plan["rows"] if r["centerId"] == cid and r["shelterId"] == s2)
+    row1 = next(r for r in plan["rows"] if r["shelterId"] == s1)
+    row2 = next(r for r in plan["rows"] if r["shelterId"] == s2)
 
     res_2way = _run_same_row_race(api_url, [vol1_tok, vol2_tok], row1["rowId"], row1["qty"], 2)
     _assert_conservation(api_url, coord_tok)
@@ -183,7 +183,7 @@ def main() -> int:
         {"requested": 20, "priority": 1, "expectedVersion": 0},
     )
     plan2 = _wait_plan_ready(api_url, coord_tok)
-    row3 = next(r for r in plan2["rows"] if r["centerId"] == cid and r["shelterId"] == s3)
+    row3 = next(r for r in plan2["rows"] if r["shelterId"] == s3)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         distinct_codes = list(pool.map(distinct_claim, [(vol1_tok, row2), (vol2_tok, row3)]))
@@ -199,7 +199,7 @@ def main() -> int:
         {"requested": 10, "priority": 3, "expectedVersion": 0},
     )
     plan3 = _wait_plan_ready(api_url, coord_tok)
-    row4 = next(r for r in plan3["rows"] if r["centerId"] == cid and r["shelterId"] == s4)
+    row4 = next(r for r in plan3["rows"] if r["shelterId"] == s4)
     res_20way = _run_same_row_race(api_url, [vol1_tok, vol2_tok], row4["rowId"], row4["qty"], 20)
     _assert_conservation(api_url, coord_tok)
 
