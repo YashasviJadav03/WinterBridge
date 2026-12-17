@@ -3,8 +3,20 @@
 from __future__ import annotations
 
 import math
+import time
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+
+from botocore.exceptions import ClientError
+
+from app.store import (
+    count_events,
+    get_table_name,
+    get_workspace_pk,
+    query_prefix,
+    serialize_item,
+)
 
 EARTH_RADIUS_KM = 6371.0
 PRIORITY_LABELS = {3: "Urgent (3/3)", 2: "High (2/3)", 1: "Standard (1/3)"}
@@ -228,3 +240,66 @@ def compute_fcfs_baseline(
         "unmetUnits": unmet_units,
         "unitDistanceKm": round(unit_distance, 2),
     }
+
+
+def recompute_and_store_plan(
+    ddb: Any,
+    newest_event_created_at: str | None = None,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Read consistent snapshot (bracketed event count) and conditionally put PLAN#CURRENT."""
+    t0 = time.perf_counter()
+    c1 = 0
+    centers: list[dict[str, Any]] = []
+    stocks: list[dict[str, Any]] = []
+    shelters: list[dict[str, Any]] = []
+    requests: list[dict[str, Any]] = []
+
+    for _ in range(3):
+        c1 = count_events(ddb, consistent=True)
+        centers = query_prefix(ddb, "CENTER#", consistent=True)
+        stocks = query_prefix(ddb, "STOCK#", consistent=True)
+        shelters = query_prefix(ddb, "SHELTER#", consistent=True)
+        requests = query_prefix(ddb, "REQ#", consistent=True)
+        c2 = count_events(ddb, consistent=True)
+        if c1 == c2:
+            break
+    else:
+        raise RuntimeError("Snapshot event count changed during bracketed read.")
+
+    plan = compute_plan(centers, stocks, shelters, requests, based_on_event_count=c1)
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    plan_item = {
+        "PK": get_workspace_pk(),
+        "SK": "PLAN#CURRENT",
+        "planId": plan["planId"],
+        "basedOnEventCount": c1,
+        "generatedAt": now_iso,
+        "algorithm": plan["algorithm"],
+        "rows": plan["rows"],
+        "unmet": plan["unmet"],
+        "metrics": plan["metrics"],
+    }
+
+    try:
+        ddb.put_item(
+            TableName=get_table_name(),
+            Item=serialize_item(plan_item),
+            ConditionExpression="attribute_not_exists(#pk) OR #basedOn < :c1",
+            ExpressionAttributeNames={"#pk": "PK", "#basedOn": "basedOnEventCount"},
+            ExpressionAttributeValues=serialize_item({":c1": c1}),
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+
+    duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    lag_ms = 0.0
+    if newest_event_created_at:
+        try:
+            ev_dt = datetime.fromisoformat(newest_event_created_at.replace("Z", "+00:00"))
+            lag_ms = max(0.0, round((now_dt - ev_dt).total_seconds() * 1000.0, 2))
+        except ValueError:
+            lag_ms = 0.0
+
+    return plan_item, {"durationMs": duration_ms, "lagMs": lag_ms}

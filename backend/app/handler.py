@@ -10,6 +10,7 @@ from typing import Any
 
 from app.auth import AuthError, extract_actor, require_role
 from app.mutations import add_stock, create_center, create_shelter, upsert_request
+from app.planner import recompute_and_store_plan
 from app.store import (
     count_events,
     get_ddb_client,
@@ -261,6 +262,67 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             )
             out = {k: v for k, v in req_item.items() if k not in ("PK", "SK")}
             return _response(200, {"data": out})
+
+        if method == "GET" and path == "/plan":
+            require_role(actor, ("coordinator", "volunteer"))
+            plan = get_item(client, "PLAN#CURRENT", consistent=True)
+            current_events = count_events(client, consistent=True)
+            if plan is None:
+                return _response(
+                    200,
+                    {
+                        "data": {
+                            "planId": None,
+                            "status": "EMPTY",
+                            "basedOnEventCount": 0,
+                            "currentEventCount": current_events,
+                            "generatedAt": None,
+                            "algorithm": "urgency-first-nearest-haversine",
+                            "rows": [],
+                            "unmet": [],
+                            "metrics": {"plannedUnits": 0, "unmetUnits": 0, "unitDistanceKm": 0},
+                        }
+                    },
+                )
+            based_on = int(plan.get("basedOnEventCount", 0))
+            status = "READY" if based_on >= current_events else "UPDATING"
+            return _response(
+                200,
+                {
+                    "data": {
+                        "planId": plan.get("planId"),
+                        "status": status,
+                        "basedOnEventCount": based_on,
+                        "currentEventCount": current_events,
+                        "generatedAt": plan.get("generatedAt"),
+                        "algorithm": plan.get("algorithm"),
+                        "rows": plan.get("rows", []),
+                        "unmet": plan.get("unmet", []),
+                        "metrics": plan.get("metrics", {}),
+                    }
+                },
+            )
+
+        if method == "POST" and path == "/plan/refresh":
+            require_role(actor, ("coordinator",))
+            plan_item, _ = recompute_and_store_plan(client)
+            based_on = int(plan_item["basedOnEventCount"])
+            return _response(
+                200,
+                {
+                    "data": {
+                        "planId": plan_item["planId"],
+                        "status": "READY",
+                        "basedOnEventCount": based_on,
+                        "currentEventCount": based_on,
+                        "generatedAt": plan_item["generatedAt"],
+                        "algorithm": plan_item["algorithm"],
+                        "rows": plan_item["rows"],
+                        "unmet": plan_item["unmet"],
+                        "metrics": plan_item["metrics"],
+                    }
+                },
+            )
 
         if method == "GET" and path == "/events":
             require_role(actor, ("coordinator",))
