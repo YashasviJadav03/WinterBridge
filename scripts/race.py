@@ -132,7 +132,7 @@ def main() -> int:
         "POST", f"{api_url}/centers", coord_tok, {"name": "R-Centre", "lat": 23.21, "lon": 72.64}
     )
     cid = c_resp["data"]["id"]
-    _api_call("POST", f"{api_url}/centers/{cid}/stock", coord_tok, {"item": "BLANKET", "quantity": 100})
+    _api_call("POST", f"{api_url}/centers/{cid}/stock", coord_tok, {"item": "BLANKET", "quantity": 200})
 
     _, s1_resp, _ = _api_call(
         "POST", f"{api_url}/shelters", coord_tok, {"name": "R-Shelter-1", "lat": 23.22, "lon": 72.65}
@@ -196,7 +196,7 @@ def main() -> int:
     s4 = s4_resp["data"]["id"]
     _api_call(
         "PUT", f"{api_url}/shelters/{s4}/requests/BLANKET", coord_tok,
-        {"requested": 10, "priority": 1, "expectedVersion": 0},
+        {"requested": 10, "priority": 3, "expectedVersion": 0},
     )
     plan3 = _wait_plan_ready(api_url, coord_tok)
     row4 = next(r for r in plan3["rows"] if r["centerId"] == cid and r["shelterId"] == s4)
