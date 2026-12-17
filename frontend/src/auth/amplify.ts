@@ -60,7 +60,17 @@ export async function performSignIn(email: string, password: string): Promise<{
   sub: string;
   role: UserRole;
 }> {
-  const res = await signIn({ username: email, password });
+  let res;
+  try {
+    res = await signIn({ username: email, password });
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('already a signed in user')) {
+      await signOut().catch(() => {});
+      res = await signIn({ username: email, password });
+    } else {
+      throw err;
+    }
+  }
   if (!res.isSignedIn) {
     throw new Error('Sign-in requires additional verification.');
   }
