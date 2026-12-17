@@ -5,7 +5,7 @@ Description: WinterBridge serverless relief coordination backend
 Parameters:
   WebOrigin:
     Type: String
-    Default: "http://localhost:5173"
+    Default: "http://127.0.0.1:5173"
     Description: Exact HTTPS Amplify origin (set after Amplify app creation)
   DevOrigin:
     Type: String
