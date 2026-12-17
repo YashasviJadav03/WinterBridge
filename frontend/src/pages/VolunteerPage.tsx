@@ -1,21 +1,20 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, mapUiErrorMessage } from '../api/client';
+import { ApiClientError, api, mapUiErrorMessage } from '../api/client';
+import { useClaimKeys } from '../api/useClaimKeys';
+import { usePlanQuery } from '../api/usePlanQuery';
 import { Layout } from '../components/Layout';
 import { PlanStatusBanner } from '../components/PlanStatusBanner';
 
 export function VolunteerPage() {
   const qc = useQueryClient();
+  const { getKey, clearKey } = useClaimKeys();
   const [tab, setTab] = useState<'available' | 'mine'>('available');
   const [notice, setNotice] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
 
-  const planQ = useQuery({
-    queryKey: ['plan'],
-    queryFn: api.plan,
-    refetchInterval: (q) => (q.state.data?.status === 'UPDATING' ? 2000 : 12000),
-  });
+  const planQ = usePlanQuery();
   const deliveriesQ = useQuery({
     queryKey: ['deliveries'],
     queryFn: api.deliveries,
@@ -31,13 +30,17 @@ export function VolunteerPage() {
   const claimM = useMutation({
     mutationFn: ({ rowId, qty, key }: { rowId: string; qty: number; key: string }) =>
       api.claimDelivery(rowId, qty, key),
-    onSuccess: (d) => {
+    onSuccess: (d, vars) => {
+      clearKey(vars.rowId);
       setErrMsg(null);
       setNotice(`${d.qty} ${d.item.toLowerCase()}s reserved. Pickup ready.`);
       setTab('mine');
       invalidate();
     },
-    onError: (e) => {
+    onError: (e, vars) => {
+      if (e instanceof ApiClientError && e.status === 409) {
+        clearKey(vars.rowId);
+      }
       setNotice(null);
       setErrorAndRefresh(e);
     },
@@ -158,7 +161,7 @@ export function VolunteerPage() {
                       claimM.mutate({
                         rowId: row.rowId,
                         qty: row.qty,
-                        key: crypto.randomUUID(),
+                        key: getKey(row.rowId),
                       })
                     }
                     className="w-full py-2.5 rounded bg-[#245D9C] text-white font-medium text-sm min-h-[44px]"

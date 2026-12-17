@@ -116,6 +116,37 @@ export function NetworkPage() {
 
   const pickedUpDeliveries = (deliveriesQ.data ?? []).filter((d) => d.status === 'PICKED_UP');
 
+  // Compute live release preview for the selected shelter/item request edit
+  const currentShelter = (sheltersQ.data ?? []).find((s) => s.id === reqShelter);
+  const currentReq = currentShelter?.requests.find((r) => r.item === reqItem);
+  const parsedReqQty = Number(reqQty);
+  const matchingDeliveries = (deliveriesQ.data ?? []).filter(
+    (d) => d.shelterId === reqShelter && d.item === reqItem,
+  );
+  const matchingClaimed = matchingDeliveries
+    .filter((d) => d.status === 'CLAIMED')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const matchingPickedUp = matchingDeliveries.filter((d) => d.status === 'PICKED_UP');
+
+  let previewReleases: typeof matchingClaimed = [];
+  let previewBlockedByPickedUp = false;
+  let previewBelowDelivered = false;
+  if (currentReq && Number.isFinite(parsedReqQty) && parsedReqQty >= 0) {
+    if (parsedReqQty < currentReq.delivered) {
+      previewBelowDelivered = true;
+    } else if (parsedReqQty < currentReq.committed + currentReq.delivered) {
+      let releasedQty = 0;
+      for (const d of matchingClaimed) {
+        if (currentReq.committed - releasedQty + currentReq.delivered <= parsedReqQty) break;
+        previewReleases.push(d);
+        releasedQty += d.qty;
+      }
+      if (currentReq.committed - releasedQty + currentReq.delivered > parsedReqQty) {
+        previewBlockedByPickedUp = true;
+      }
+    }
+  }
+
   return (
     <Layout title="Network & demand">
       <div className="space-y-6">
@@ -363,6 +394,23 @@ export function NetworkPage() {
                 <p className="text-xs text-slate-600">
                   Lowering requested below committed releases CLAIMED deliveries automatically, or prompts Redirect for PICKED_UP goods.
                 </p>
+                {previewBelowDelivered && (
+                  <div role="status" className="text-xs bg-[#FEE4E2] text-[#B42318] p-2.5 rounded">
+                    Release preview: {parsedReqQty} is below already delivered units ({currentReq?.delivered}). Edit will be rejected.
+                  </div>
+                )}
+                {previewBlockedByPickedUp && (
+                  <div role="status" className="text-xs bg-[#FEF3C7] text-[#B45309] p-2.5 rounded">
+                    Release preview: {matchingPickedUp.length} in-transit (PICKED_UP) delivery must be redirected below before cutting to {parsedReqQty}.
+                  </div>
+                )}
+                {!previewBlockedByPickedUp && previewReleases.length > 0 && (
+                  <div role="status" className="text-xs bg-[#FEF3C7] text-[#B45309] p-2.5 rounded">
+                    Release preview: saving will atomically release {previewReleases.length} CLAIMED{' '}
+                    {previewReleases.length === 1 ? 'delivery' : 'deliveries'} (
+                    {previewReleases.map((d) => `${d.id}: ${d.qty} ${d.item}`).join(', ')}) back to available stock.
+                  </div>
+                )}
                 <button
                   type="submit"
                   disabled={upsertReqM.isPending}

@@ -118,6 +118,8 @@ export interface OverviewData {
     committed: number;
     delivered: number;
     unassignedNeed: number;
+    requested?: number;
+    fulfillmentPct?: number | null;
   };
   ledger: LedgerEntry[];
   planStatus: PlanStatus;

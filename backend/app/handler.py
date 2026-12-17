@@ -156,6 +156,10 @@ def _build_overview(ddb: Any, actor_sub: str, actor_role: str) -> dict[str, Any]
     committed = sum(int(s.get("reserved", 0)) + int(s.get("inTransit", 0)) for s in stocks)
     delivered = sum(int(s.get("delivered", 0)) for s in stocks)
     unassigned = sum(int(r.get("outstanding", 0)) for r in requests)
+    total_requested = sum(int(r.get("requested", 0)) for r in requests)
+    fulfillment_pct = (
+        round((delivered / total_requested) * 100.0, 1) if total_requested > 0 else None
+    )
 
     ledger = [
         {
@@ -197,6 +201,8 @@ def _build_overview(ddb: Any, actor_sub: str, actor_role: str) -> dict[str, Any]
             "committed": committed,
             "delivered": delivered,
             "unassignedNeed": unassigned,
+            "requested": total_requested,
+            "fulfillmentPct": fulfillment_pct,
         },
         "ledger": ledger,
         "planStatus": plan_status,

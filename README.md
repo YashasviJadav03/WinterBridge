@@ -7,9 +7,13 @@ WinterBridge coordinates winter relief drives (blankets and jackets) across coll
 > **Synthetic data disclaimer**: All centre/shelter names, coordinates near Gandhinagar, quantities, and test users are **fictional synthetic demo data**. This is a hackathon prototype, not a deployed humanitarian service.
 
 ## Demo & Live App
-- **Demo video**: *Pending live deployment & recording*
-- **Live app URL**: *Pending Amplify deploy*
-- **Test credentials**: Created via `scripts/create_users.sh` from environment variables (never committed).
+- **Demo video**: *Pending final recording*
+- **Live app URL**: https://winterbridge.amplify.app/
+- **Test credentials** (synthetic data only):
+  - Coordinator: `coord@example.com`
+  - Volunteer 1: `volunteer1@example.com`
+  - Volunteer 2: `volunteer2@example.com`
+  - *(Passwords are provisioned via `scripts/create_users.sh` from environment variables and provided in the submission writeup.)*
 
 ## Features
 - **Coordinator Command Board**: Real-time totals, per-centre conservation ledger (`received = available + reserved + inTransit + delivered`), Leaflet/OpenStreetMap network map with accessible list fallback, and Open-Meteo advisory forecast chip.
@@ -56,9 +60,13 @@ WinterBridge coordinates winter relief drives (blankets and jackets) across coll
 > **Synthetic data disclaimer**: All centre/shelter names, coordinates near Gandhinagar, quantities, and test users are **fictional synthetic demo data**. This is a hackathon prototype, not a deployed humanitarian service.
 
 ## Demo & Live App
-- **Demo video**: *Pending live deployment & recording*
-- **Live app URL**: *Pending Amplify deploy*
-- **Test credentials**: Created via `scripts/create_users.sh` from environment variables (never committed).
+- **Demo video**: *Pending final recording*
+- **Live app URL**: https://winterbridge.amplify.app/
+- **Test credentials** (synthetic data only):
+  - Coordinator: `coord@example.com`
+  - Volunteer 1: `volunteer1@example.com`
+  - Volunteer 2: `volunteer2@example.com`
+  - *(Passwords are provisioned via `scripts/create_users.sh` from environment variables and provided in the submission writeup.)*
 
 ## Features
 - **Coordinator Command Board**: Real-time totals, per-centre conservation ledger (`received = available + reserved + inTransit + delivered`), Leaflet/OpenStreetMap network map with accessible list fallback, and Open-Meteo advisory forecast chip.
