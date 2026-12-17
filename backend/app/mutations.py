@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import random
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
 
 from botocore.exceptions import ClientError
 
@@ -16,6 +19,7 @@ from app.store import (
     new_ulid,
     query_prefix,
     serialize_item,
+    to_json_safe,
 )
 from app.validate import ApiError
 
@@ -327,5 +331,432 @@ def upsert_request(
     ]
     _run_transaction(ddb, tx, conflict_code="VERSION_CONFLICT")
     updated = get_item(ddb, sk, consistent=True)
+    assert updated is not None
+    return updated
+
+
+def classify_claim_cancellation(reasons: list[dict[str, Any]]) -> str:
+    """Classify TransactionCanceledException reasons for claim (order: STOCK, REQ, DELIVERY, EVENT, IDEMP)."""
+    codes = [r.get("Code") for r in reasons]
+    # Precedence for ConditionalCheckFailed: IDEMP (4), DELIVERY (2), STOCK (0), REQ (1)
+    if len(codes) > 4 and codes[4] == "ConditionalCheckFailed":
+        return "replay"
+    if len(codes) > 2 and codes[2] == "ConditionalCheckFailed":
+        return "already"
+    if len(codes) > 0 and codes[0] == "ConditionalCheckFailed":
+        return "stock"
+    if len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
+        return "demand"
+    if any(
+        c in ("TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded")
+        for c in codes
+    ):
+        return "retry"
+    return "stock"
+
+
+def _claim_request_hash(row_id: str, qty: int) -> str:
+    return hashlib.sha256(f"POST /deliveries/claim:{row_id}:{qty}".encode("utf-8")).hexdigest()
+
+
+def _deterministic_delivery_id(plan_id: str, row_id: str) -> str:
+    digest = hashlib.sha256(f"{plan_id}{row_id}".encode("utf-8")).hexdigest()
+    return f"d-{digest[:12]}"
+
+
+def _replay_or_conflict(idem_item: dict[str, Any], req_hash: str) -> tuple[int, dict[str, Any]]:
+    if idem_item.get("requestHash") != req_hash:
+        raise ApiError(409, "IDEMPOTENCY_MISMATCH", "Idempotency-Key reused with a different payload.")
+    return 200, dict(idem_item["result"])
+
+
+def claim_delivery(
+    ddb: Any,
+    actor: Actor,
+    idempotency_key: str,
+    row_id: str,
+    qty: int,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[int, dict[str, Any], int]:
+    """Atomically claim a plan row with idempotency and bounded jittered retry.
+
+    Returns (http_status, delivery_dict, retry_count).
+    """
+    req_hash = _claim_request_hash(row_id, qty)
+    idem_sk = f"IDEMP#{actor.sub}#{idempotency_key}"
+    existing_idem = get_item(ddb, idem_sk, consistent=True)
+    if existing_idem is not None:
+        status, result = _replay_or_conflict(existing_idem, req_hash)
+        return status, result, 0
+
+    plan = get_item(ddb, "PLAN#CURRENT", consistent=True)
+    if not plan:
+        raise ApiError(409, "STALE_PLAN", "No active plan available.")
+    matching_row = next(
+        (r for r in plan.get("rows", []) if r.get("rowId") == row_id),
+        None,
+    )
+    if not matching_row or int(matching_row.get("qty", 0)) != qty:
+        raise ApiError(409, "STALE_PLAN", "Plan row missing or quantity changed.")
+
+    plan_id = str(plan["planId"])
+    center_id = str(matching_row["centerId"])
+    shelter_id = str(matching_row["shelterId"])
+    item = str(matching_row["item"])
+    server_qty = int(matching_row["qty"])
+    delivery_id = _deterministic_delivery_id(plan_id, row_id)
+    now = utc_now_iso()
+    expires_at = int(time.time()) + 7 * 86400
+
+    delivery_result = {
+        "id": delivery_id,
+        "centerId": center_id,
+        "shelterId": shelter_id,
+        "item": item,
+        "qty": server_qty,
+        "volunteerSub": actor.sub,
+        "status": "CLAIMED",
+        "rowId": row_id,
+        "planId": plan_id,
+        "version": 1,
+        "createdAt": now,
+        "updatedAt": now,
+    }
+
+    table = get_table_name()
+    pk = get_workspace_pk()
+    tx = [
+        # 0: STOCK
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"STOCK#{center_id}#{item}"}),
+                "UpdateExpression": "SET #available = #available - :q, #reserved = #reserved + :q",
+                "ConditionExpression": "#available >= :q",
+                "ExpressionAttributeNames": {"#available": "available", "#reserved": "reserved"},
+                "ExpressionAttributeValues": serialize_item({":q": server_qty}),
+            }
+        },
+        # 1: REQ
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"REQ#{shelter_id}#{item}"}),
+                "UpdateExpression": (
+                    "SET #committed = #committed + :q, "
+                    "#outstanding = #outstanding - :q, "
+                    "#version = #version + :one"
+                ),
+                "ConditionExpression": "#outstanding >= :q",
+                "ExpressionAttributeNames": {
+                    "#committed": "committed",
+                    "#outstanding": "outstanding",
+                    "#version": "version",
+                },
+                "ExpressionAttributeValues": serialize_item({":q": server_qty, ":one": 1}),
+            }
+        },
+        # 2: DELIVERY
+        {
+            "Put": {
+                "TableName": table,
+                "Item": serialize_item({"PK": pk, "SK": f"DELIVERY#{delivery_id}", **delivery_result}),
+                "ConditionExpression": "attribute_not_exists(#pk)",
+                "ExpressionAttributeNames": {"#pk": "PK"},
+            }
+        },
+        # 3: EVENT
+        build_event_put(
+            "StockReserved",
+            actor.sub,
+            delivery_id,
+            {
+                "deliveryId": delivery_id,
+                "centerId": center_id,
+                "shelterId": shelter_id,
+                "item": item,
+                "qty": server_qty,
+                "planId": plan_id,
+                "rowId": row_id,
+            },
+            created_at=now,
+        ),
+        # 4: IDEMP
+        {
+            "Put": {
+                "TableName": table,
+                "Item": serialize_item(
+                    {
+                        "PK": pk,
+                        "SK": idem_sk,
+                        "requestHash": req_hash,
+                        "result": to_json_safe(delivery_result),
+                        "expiresAt": expires_at,
+                    }
+                ),
+                "ConditionExpression": "attribute_not_exists(#pk)",
+                "ExpressionAttributeNames": {"#pk": "PK"},
+            }
+        },
+    ]
+
+    retries = 0
+    for attempt in range(4):
+        try:
+            ddb.transact_write_items(TransactItems=tx)
+            return 201, delivery_result, retries
+        except ClientError as exc:
+            err_code = exc.response.get("Error", {}).get("Code", "")
+            if err_code in ("ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"):
+                if attempt < 3:
+                    retries += 1
+                    sleep_fn(random.uniform(0.0, min(0.4, 0.025 * (2**attempt))))
+                    continue
+                raise ApiError(503, "RETRY_LATER", "Busy right now. Try again.")
+            if err_code != "TransactionCanceledException":
+                raise
+            reasons = exc.response.get("CancellationReasons", [])
+            kind = classify_claim_cancellation(reasons)
+            if kind == "replay":
+                replayed = get_item(ddb, idem_sk, consistent=True)
+                if replayed is None:
+                    raise ApiError(409, "ALREADY_CLAIMED", "Claim already processed.")
+                status, result = _replay_or_conflict(replayed, req_hash)
+                return status, result, retries
+            if kind == "already":
+                raise ApiError(409, "ALREADY_CLAIMED", "This plan row was already claimed.")
+            if kind == "stock":
+                raise ApiError(409, "STOCK_CONFLICT", "Not enough available stock now.")
+            if kind == "demand":
+                raise ApiError(409, "DEMAND_CONFLICT", "Shelter outstanding demand changed.")
+            if attempt < 3:
+                retries += 1
+                sleep_fn(random.uniform(0.0, min(0.4, 0.025 * (2**attempt))))
+                continue
+            raise ApiError(503, "RETRY_LATER", "Busy right now. Try again.")
+
+    raise ApiError(503, "RETRY_LATER", "Busy right now. Try again.")
+
+
+def _get_owned_delivery(ddb: Any, actor: Actor, delivery_id: str) -> dict[str, Any]:
+    delivery = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+    if not delivery:
+        raise ApiError(404, "NOT_FOUND", f"Delivery {delivery_id} not found.")
+    if delivery.get("volunteerSub") != actor.sub:
+        raise ApiError(403, "FORBIDDEN", "Delivery belongs to another volunteer.")
+    return delivery
+
+
+def pickup_delivery(ddb: Any, actor: Actor, delivery_id: str) -> dict[str, Any]:
+    delivery = _get_owned_delivery(ddb, actor, delivery_id)
+    if delivery["status"] == "PICKED_UP":
+        return delivery
+    if delivery["status"] != "CLAIMED":
+        raise ApiError(409, "STATE_CONFLICT", f"Cannot pick up delivery in state {delivery['status']}.")
+
+    qty = int(delivery["qty"])
+    center_id = str(delivery["centerId"])
+    item = str(delivery["item"])
+    now = utc_now_iso()
+    table = get_table_name()
+    pk = get_workspace_pk()
+
+    tx = [
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"DELIVERY#{delivery_id}"}),
+                "UpdateExpression": "SET #status = :picked, #version = #version + :one, #updatedAt = :now",
+                "ConditionExpression": "#status = :claimed AND #vol = :sub",
+                "ExpressionAttributeNames": {
+                    "#status": "status",
+                    "#version": "version",
+                    "#updatedAt": "updatedAt",
+                    "#vol": "volunteerSub",
+                },
+                "ExpressionAttributeValues": serialize_item(
+                    {":picked": "PICKED_UP", ":claimed": "CLAIMED", ":sub": actor.sub, ":one": 1, ":now": now}
+                ),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"STOCK#{center_id}#{item}"}),
+                "UpdateExpression": "SET #reserved = #reserved - :q, #inTransit = #inTransit + :q",
+                "ConditionExpression": "#reserved >= :q",
+                "ExpressionAttributeNames": {"#reserved": "reserved", "#inTransit": "inTransit"},
+                "ExpressionAttributeValues": serialize_item({":q": qty}),
+            }
+        },
+        build_event_put(
+            "DeliveryPickedUp",
+            actor.sub,
+            delivery_id,
+            {"deliveryId": delivery_id, "centerId": center_id, "item": item, "qty": qty},
+            created_at=now,
+        ),
+    ]
+    _run_transaction(ddb, tx, conflict_code="STATE_CONFLICT")
+    updated = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+    assert updated is not None
+    return updated
+
+
+def complete_delivery(ddb: Any, actor: Actor, delivery_id: str) -> dict[str, Any]:
+    delivery = _get_owned_delivery(ddb, actor, delivery_id)
+    if delivery["status"] == "DELIVERED":
+        return delivery
+    if delivery["status"] != "PICKED_UP":
+        raise ApiError(409, "STATE_CONFLICT", f"Cannot complete delivery in state {delivery['status']}.")
+
+    qty = int(delivery["qty"])
+    center_id = str(delivery["centerId"])
+    shelter_id = str(delivery["shelterId"])
+    item = str(delivery["item"])
+    now = utc_now_iso()
+    table = get_table_name()
+    pk = get_workspace_pk()
+
+    tx = [
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"DELIVERY#{delivery_id}"}),
+                "UpdateExpression": "SET #status = :delivered, #version = #version + :one, #updatedAt = :now",
+                "ConditionExpression": "#status = :picked AND #vol = :sub",
+                "ExpressionAttributeNames": {
+                    "#status": "status",
+                    "#version": "version",
+                    "#updatedAt": "updatedAt",
+                    "#vol": "volunteerSub",
+                },
+                "ExpressionAttributeValues": serialize_item(
+                    {":delivered": "DELIVERED", ":picked": "PICKED_UP", ":sub": actor.sub, ":one": 1, ":now": now}
+                ),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"STOCK#{center_id}#{item}"}),
+                "UpdateExpression": "SET #inTransit = #inTransit - :q, #delivered = #delivered + :q",
+                "ConditionExpression": "#inTransit >= :q",
+                "ExpressionAttributeNames": {"#inTransit": "inTransit", "#delivered": "delivered"},
+                "ExpressionAttributeValues": serialize_item({":q": qty}),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"REQ#{shelter_id}#{item}"}),
+                "UpdateExpression": (
+                    "SET #committed = #committed - :q, #delivered = #delivered + :q, #version = #version + :one"
+                ),
+                "ConditionExpression": "#committed >= :q",
+                "ExpressionAttributeNames": {
+                    "#committed": "committed",
+                    "#delivered": "delivered",
+                    "#version": "version",
+                },
+                "ExpressionAttributeValues": serialize_item({":q": qty, ":one": 1}),
+            }
+        },
+        build_event_put(
+            "DeliveryCompleted",
+            actor.sub,
+            delivery_id,
+            {"deliveryId": delivery_id, "shelterId": shelter_id, "item": item, "qty": qty},
+            created_at=now,
+        ),
+    ]
+    _run_transaction(ddb, tx, conflict_code="STATE_CONFLICT")
+    updated = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+    assert updated is not None
+    return updated
+
+
+def cancel_delivery(
+    ddb: Any, actor: Actor, delivery_id: str, reason: str = "VOLUNTEER_CANCELLED"
+) -> dict[str, Any]:
+    delivery = _get_owned_delivery(ddb, actor, delivery_id)
+    if delivery["status"] == "CANCELLED":
+        return delivery
+    if delivery["status"] != "CLAIMED":
+        raise ApiError(409, "STATE_CONFLICT", f"Cannot cancel delivery in state {delivery['status']}.")
+
+    qty = int(delivery["qty"])
+    center_id = str(delivery["centerId"])
+    shelter_id = str(delivery["shelterId"])
+    item = str(delivery["item"])
+    now = utc_now_iso()
+    table = get_table_name()
+    pk = get_workspace_pk()
+
+    tx = [
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"DELIVERY#{delivery_id}"}),
+                "UpdateExpression": (
+                    "SET #status = :cancelled, #cancelReason = :reason, "
+                    "#version = #version + :one, #updatedAt = :now"
+                ),
+                "ConditionExpression": "#status = :claimed AND #vol = :sub",
+                "ExpressionAttributeNames": {
+                    "#status": "status",
+                    "#cancelReason": "cancelReason",
+                    "#version": "version",
+                    "#updatedAt": "updatedAt",
+                    "#vol": "volunteerSub",
+                },
+                "ExpressionAttributeValues": serialize_item(
+                    {
+                        ":cancelled": "CANCELLED",
+                        ":reason": reason,
+                        ":claimed": "CLAIMED",
+                        ":sub": actor.sub,
+                        ":one": 1,
+                        ":now": now,
+                    }
+                ),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"STOCK#{center_id}#{item}"}),
+                "UpdateExpression": "SET #reserved = #reserved - :q, #available = #available + :q",
+                "ConditionExpression": "#reserved >= :q",
+                "ExpressionAttributeNames": {"#reserved": "reserved", "#available": "available"},
+                "ExpressionAttributeValues": serialize_item({":q": qty}),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"REQ#{shelter_id}#{item}"}),
+                "UpdateExpression": (
+                    "SET #committed = #committed - :q, #outstanding = #outstanding + :q, #version = #version + :one"
+                ),
+                "ConditionExpression": "#committed >= :q",
+                "ExpressionAttributeNames": {
+                    "#committed": "committed",
+                    "#outstanding": "outstanding",
+                    "#version": "version",
+                },
+                "ExpressionAttributeValues": serialize_item({":q": qty, ":one": 1}),
+            }
+        },
+        build_event_put(
+            "DeliveryCancelled",
+            actor.sub,
+            delivery_id,
+            {"deliveryId": delivery_id, "centerId": center_id, "shelterId": shelter_id, "item": item, "qty": qty, "reason": reason},
+            created_at=now,
+        ),
+    ]
+    _run_transaction(ddb, tx, conflict_code="STATE_CONFLICT")
+    updated = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
     assert updated is not None
     return updated

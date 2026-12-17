@@ -9,7 +9,16 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.auth import AuthError, extract_actor, require_role
-from app.mutations import add_stock, create_center, create_shelter, upsert_request
+from app.mutations import (
+    add_stock,
+    cancel_delivery,
+    claim_delivery,
+    complete_delivery,
+    create_center,
+    create_shelter,
+    pickup_delivery,
+    upsert_request,
+)
 from app.planner import recompute_and_store_plan
 from app.store import (
     count_events,
@@ -85,6 +94,15 @@ def _parse_json_body(event: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ApiError(400, "VALIDATION", "Request body must be a JSON object.")
     return parsed
+
+
+def _get_header(event: dict[str, Any], name: str) -> str | None:
+    headers = event.get("headers") or {}
+    target = name.lower()
+    for k, v in headers.items():
+        if k.lower() == target and v is not None:
+            return str(v).strip()
+    return None
 
 
 def _build_overview(ddb: Any, actor_sub: str, actor_role: str) -> dict[str, Any]:
@@ -323,6 +341,58 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
                     }
                 },
             )
+
+        if method == "GET" and path == "/deliveries":
+            require_role(actor, ("coordinator", "volunteer"))
+            deliveries = query_prefix(client, "DELIVERY#", consistent=True)
+            if actor.role == "volunteer":
+                deliveries = [d for d in deliveries if d.get("volunteerSub") == actor.sub]
+            cleaned = [
+                {k: v for k, v in d.items() if k not in ("PK", "SK")}
+                for d in sorted(deliveries, key=lambda x: str(x.get("createdAt", "")), reverse=True)
+            ]
+            return _response(200, {"data": cleaned})
+
+        if method == "POST" and path == "/deliveries/claim":
+            require_role(actor, ("volunteer",))
+            idem_key = _get_header(event, "Idempotency-Key")
+            if not idem_key or len(idem_key) > 128:
+                raise ApiError(400, "VALIDATION", "Idempotency-Key header is required.")
+            body = _parse_json_body(event)
+            row_id = body.get("rowId")
+            if not isinstance(row_id, str) or not row_id.strip():
+                raise ApiError(400, "VALIDATION", "rowId is required.")
+            qty = validate_int(body.get("qty"), "qty", min_value=1)
+            status, delivery_data, _ = claim_delivery(
+                client, actor, idem_key, row_id.strip(), qty
+            )
+            return _response(status, {"data": delivery_data})
+
+        pickup_match = re.fullmatch(r"/deliveries/([^/]+)/pickup", path)
+        if method == "POST" and pickup_match:
+            require_role(actor, ("volunteer",))
+            updated = pickup_delivery(client, actor, pickup_match.group(1))
+            out = {k: v for k, v in updated.items() if k not in ("PK", "SK")}
+            return _response(200, {"data": out})
+
+        complete_match = re.fullmatch(r"/deliveries/([^/]+)/complete", path)
+        if method == "POST" and complete_match:
+            require_role(actor, ("volunteer",))
+            updated = complete_delivery(client, actor, complete_match.group(1))
+            out = {k: v for k, v in updated.items() if k not in ("PK", "SK")}
+            return _response(200, {"data": out})
+
+        cancel_match = re.fullmatch(r"/deliveries/([^/]+)/cancel", path)
+        if method == "POST" and cancel_match:
+            require_role(actor, ("volunteer",))
+            body = _parse_json_body(event)
+            raw_reason = body.get("reason")
+            reason = "VOLUNTEER_CANCELLED"
+            if raw_reason is not None:
+                reason = validate_name(raw_reason, field="reason")
+            updated = cancel_delivery(client, actor, cancel_match.group(1), reason=reason)
+            out = {k: v for k, v in updated.items() if k not in ("PK", "SK")}
+            return _response(200, {"data": out})
 
         if method == "GET" and path == "/events":
             require_role(actor, ("coordinator",))
