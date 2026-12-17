@@ -4,10 +4,28 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any
 
 from app.auth import AuthError, extract_actor, require_role
+from app.mutations import add_stock, create_center, create_shelter, upsert_request
+from app.store import (
+    count_events,
+    get_ddb_client,
+    get_item,
+    query_events_page,
+    query_prefix,
+    to_json_safe,
+)
+from app.validate import (
+    ApiError,
+    validate_coordinates,
+    validate_int,
+    validate_item,
+    validate_name,
+    validate_priority,
+)
 
 
 def _utc_now_iso() -> str:
@@ -21,21 +39,17 @@ def _response(status_code: int, body: dict[str, Any]) -> dict[str, Any]:
             "Content-Type": "application/json",
             "Cache-Control": "no-store",
         },
-        "body": json.dumps(body, separators=(",", ":")),
+        "body": json.dumps(to_json_safe(body), separators=(",", ":")),
     }
 
 
-def _error_response(status_code: int, code: str, message: str, request_id: str) -> dict[str, Any]:
-    return _response(
-        status_code,
-        {
-            "error": {
-                "code": code,
-                "message": message,
-                "requestId": request_id,
-            }
-        },
-    )
+def _error_response(
+    status_code: int, code: str, message: str, request_id: str, details: Any = None
+) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message, "requestId": request_id}
+    if details is not None:
+        err["details"] = details
+    return _response(status_code, {"error": err})
 
 
 def _get_request_id(event: dict[str, Any], context: Any) -> str:
@@ -55,7 +69,91 @@ def _get_method_and_path(event: dict[str, Any]) -> tuple[str, str]:
     return method, path
 
 
-def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
+def _parse_json_body(event: dict[str, Any]) -> dict[str, Any]:
+    raw = event.get("body")
+    if raw is None or raw == "":
+        return {}
+    if event.get("isBase64Encoded"):
+        import base64
+
+        raw = base64.b64decode(raw).decode("utf-8")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ApiError(400, "VALIDATION", "Request body must be valid JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise ApiError(400, "VALIDATION", "Request body must be a JSON object.")
+    return parsed
+
+
+def _build_overview(ddb: Any, actor_sub: str, actor_role: str) -> dict[str, Any]:
+    centers = {c["id"]: c for c in query_prefix(ddb, "CENTER#", consistent=True)}
+    stocks = query_prefix(ddb, "STOCK#", consistent=True)
+    shelters = {s["id"]: s for s in query_prefix(ddb, "SHELTER#", consistent=True)}
+    requests = query_prefix(ddb, "REQ#", consistent=True)
+    plan = get_item(ddb, "PLAN#CURRENT", consistent=True)
+    current_events = count_events(ddb, consistent=True)
+
+    if plan is None:
+        plan_status = "EMPTY"
+    elif int(plan.get("basedOnEventCount", 0)) < current_events:
+        plan_status = "UPDATING"
+    else:
+        plan_status = "READY"
+
+    available = sum(int(s.get("available", 0)) for s in stocks)
+    committed = sum(int(s.get("reserved", 0)) + int(s.get("inTransit", 0)) for s in stocks)
+    delivered = sum(int(s.get("delivered", 0)) for s in stocks)
+    unassigned = sum(int(r.get("outstanding", 0)) for r in requests)
+
+    ledger = [
+        {
+            "centerId": st["centerId"],
+            "centerName": centers.get(st["centerId"], {}).get("name", st["centerId"]),
+            "item": st["item"],
+            "received": int(st.get("received", 0)),
+            "available": int(st.get("available", 0)),
+            "reserved": int(st.get("reserved", 0)),
+            "inTransit": int(st.get("inTransit", 0)),
+            "delivered": int(st.get("delivered", 0)),
+        }
+        for st in sorted(stocks, key=lambda x: (x["centerId"], x["item"]))
+    ]
+
+    urgent_requests = [
+        {
+            "shelterId": r["shelterId"],
+            "shelterName": shelters.get(r["shelterId"], {}).get("name", r["shelterId"]),
+            "item": r["item"],
+            "requested": int(r["requested"]),
+            "committed": int(r["committed"]),
+            "delivered": int(r["delivered"]),
+            "outstanding": int(r["outstanding"]),
+            "priority": int(r["priority"]),
+        }
+        for r in sorted(
+            requests,
+            key=lambda x: (-int(x["priority"]), str(x["createdAt"]), x["shelterId"], x["item"]),
+        )
+        if int(r.get("outstanding", 0)) > 0
+    ]
+
+    return {
+        "workspaceId": os.environ.get("WORKSPACE_ID", "demo"),
+        "actor": {"sub": actor_sub, "role": actor_role},
+        "totals": {
+            "available": available,
+            "committed": committed,
+            "delivered": delivered,
+            "unassignedNeed": unassigned,
+        },
+        "ledger": ledger,
+        "planStatus": plan_status,
+        "urgentRequests": urgent_requests,
+    }
+
+
+def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict[str, Any]:
     """Main HTTP API entrypoint."""
     request_id = _get_request_id(event, context)
     method, path = _get_method_and_path(event)
@@ -74,31 +172,118 @@ def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
             )
 
         actor = extract_actor(event)
+        client = ddb or get_ddb_client()
 
         if method == "GET" and path == "/overview":
             require_role(actor, ("coordinator", "volunteer"))
-            workspace_id = os.environ.get("WORKSPACE_ID", "demo")
-            return _response(
-                200,
-                {
-                    "data": {
-                        "workspaceId": workspace_id,
-                        "actor": {"sub": actor.sub, "role": actor.role},
-                        "totals": {
-                            "available": 0,
-                            "committed": 0,
-                            "delivered": 0,
-                            "unassignedNeed": 0,
-                        },
-                        "ledger": [],
-                        "planStatus": "EMPTY",
-                        "urgentRequests": [],
-                    }
-                },
+            return _response(200, {"data": _build_overview(client, actor.sub, actor.role)})
+
+        if method == "GET" and path == "/centers":
+            require_role(actor, ("coordinator", "volunteer"))
+            centers = query_prefix(client, "CENTER#", consistent=True)
+            stocks = query_prefix(client, "STOCK#", consistent=True)
+            by_center: dict[str, list[dict[str, Any]]] = {}
+            for st in stocks:
+                by_center.setdefault(st["centerId"], []).append(st)
+            result = []
+            for c in sorted(centers, key=lambda x: x["id"]):
+                c_out = dict(c)
+                c_out.pop("PK", None)
+                c_out.pop("SK", None)
+                c_out["stock"] = [
+                    {k: v for k, v in s.items() if k not in ("PK", "SK")}
+                    for s in sorted(by_center.get(c["id"], []), key=lambda x: x["item"])
+                ]
+                result.append(c_out)
+            return _response(200, {"data": result})
+
+        if method == "POST" and path == "/centers":
+            require_role(actor, ("coordinator",))
+            body = _parse_json_body(event)
+            name = validate_name(body.get("name"))
+            lat, lon = validate_coordinates(body.get("lat"), body.get("lon"))
+            center = create_center(client, actor, name, lat, lon)
+            out = {k: v for k, v in center.items() if k not in ("PK", "SK")}
+            return _response(201, {"data": out})
+
+        stock_match = re.fullmatch(r"/centers/([^/]+)/stock", path)
+        if method == "POST" and stock_match:
+            require_role(actor, ("coordinator",))
+            center_id = stock_match.group(1)
+            body = _parse_json_body(event)
+            item = validate_item(body.get("item"))
+            qty = validate_int(body.get("quantity"), "quantity", min_value=1)
+            stock = add_stock(client, actor, center_id, item, qty)
+            out = {k: v for k, v in stock.items() if k not in ("PK", "SK")}
+            return _response(200, {"data": out})
+
+        if method == "GET" and path == "/shelters":
+            require_role(actor, ("coordinator", "volunteer"))
+            shelters = query_prefix(client, "SHELTER#", consistent=True)
+            requests = query_prefix(client, "REQ#", consistent=True)
+            weathers = {w["SK"].split("#", 1)[1]: w for w in query_prefix(client, "WEATHER#", consistent=True)}
+            by_shelter: dict[str, list[dict[str, Any]]] = {}
+            for r in requests:
+                by_shelter.setdefault(r["shelterId"], []).append(r)
+            result = []
+            for s in sorted(shelters, key=lambda x: x["id"]):
+                s_out = {k: v for k, v in s.items() if k not in ("PK", "SK")}
+                s_out["requests"] = [
+                    {k: v for k, v in r.items() if k not in ("PK", "SK")}
+                    for r in sorted(by_shelter.get(s["id"], []), key=lambda x: x["item"])
+                ]
+                w = weathers.get(s["id"])
+                if w:
+                    s_out["weather"] = {k: v for k, v in w.items() if k not in ("PK", "SK")}
+                result.append(s_out)
+            return _response(200, {"data": result})
+
+        if method == "POST" and path == "/shelters":
+            require_role(actor, ("coordinator",))
+            body = _parse_json_body(event)
+            name = validate_name(body.get("name"))
+            lat, lon = validate_coordinates(body.get("lat"), body.get("lon"))
+            shelter = create_shelter(client, actor, name, lat, lon)
+            out = {k: v for k, v in shelter.items() if k not in ("PK", "SK")}
+            return _response(201, {"data": out})
+
+        req_match = re.fullmatch(r"/shelters/([^/]+)/requests/([^/]+)", path)
+        if method == "PUT" and req_match:
+            require_role(actor, ("coordinator",))
+            shelter_id = req_match.group(1)
+            item = validate_item(req_match.group(2))
+            body = _parse_json_body(event)
+            requested = validate_int(body.get("requested"), "requested", min_value=0)
+            priority = validate_priority(body.get("priority"))
+            expected_version = validate_int(body.get("expectedVersion"), "expectedVersion", min_value=0)
+            req_item = upsert_request(
+                client, actor, shelter_id, item, requested, priority, expected_version
             )
+            out = {k: v for k, v in req_item.items() if k not in ("PK", "SK")}
+            return _response(200, {"data": out})
+
+        if method == "GET" and path == "/events":
+            require_role(actor, ("coordinator",))
+            params = event.get("queryStringParameters") or {}
+            raw_limit = params.get("limit", "30")
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                raise ApiError(400, "VALIDATION", "limit must be an integer.")
+            if not (1 <= limit <= 100):
+                raise ApiError(400, "VALIDATION", "limit must be between 1 and 100.")
+            cursor = params.get("cursor") or None
+            event_type = params.get("type") or None
+            items, next_cursor = query_events_page(
+                client, limit=limit, cursor=cursor, event_type=event_type
+            )
+            cleaned = [{k: v for k, v in it.items() if k not in ("PK", "SK")} for it in items]
+            return _response(200, {"data": {"items": cleaned, "nextCursor": next_cursor}})
 
         return _error_response(404, "NOT_FOUND", f"Route not found: {method} {path}", request_id)
     except AuthError as exc:
         return _error_response(exc.status_code, exc.code, exc.message, request_id)
+    except ApiError as exc:
+        return _error_response(exc.status_code, exc.code, exc.message, request_id, exc.details)
     except Exception:
         return _error_response(500, "INTERNAL_ERROR", "An unexpected error occurred.", request_id)

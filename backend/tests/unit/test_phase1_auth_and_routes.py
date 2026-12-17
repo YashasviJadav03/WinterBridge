@@ -6,6 +6,9 @@ import json
 import sys
 from pathlib import Path
 
+import boto3
+from botocore.stub import Stubber
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.handler import handler
@@ -53,11 +56,21 @@ def test_overview_rejects_missing_group() -> None:
     assert body["error"]["code"] == "FORBIDDEN"
 
 
-def test_overview_accepts_coordinator_and_volunteer_group_formats() -> None:
+def test_overview_accepts_coordinator_and_volunteer_group_formats(monkeypatch) -> None:
+    monkeypatch.setenv("TABLE_NAME", "WinterBridgeTable")
+    monkeypatch.setenv("WORKSPACE_ID", "demo")
     for groups in (["coordinator"], "[coordinator]", "volunteer", "[volunteer]"):
-        res = handler(
-            _http_event("GET", "/overview", {"sub": "user-1", "cognito:groups": groups})
-        )
+        ddb = boto3.client("dynamodb", region_name="ap-south-1")
+        stubber = Stubber(ddb)
+        for _ in range(4):
+            stubber.add_response("query", {"Items": []})
+        stubber.add_response("get_item", {})
+        stubber.add_response("query", {"Count": 0})
+        with stubber:
+            res = handler(
+                _http_event("GET", "/overview", {"sub": "user-1", "cognito:groups": groups}),
+                ddb=ddb,
+            )
         assert res["statusCode"] == 200
         body = json.loads(res["body"])
         assert body["data"]["workspaceId"] == "demo"

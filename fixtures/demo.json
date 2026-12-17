@@ -1,0 +1,48 @@
+{
+  "synthetic": true,
+  "note": "Fictional relief network near Gandhinagar for WinterBridge demo only.",
+  "centers": [
+    {
+      "name": "Community Drive",
+      "lat": 23.2200,
+      "lon": 72.6500,
+      "stock": [
+        { "item": "BLANKET", "quantity": 100 }
+      ]
+    },
+    {
+      "name": "Campus Collection",
+      "lat": 23.2500,
+      "lon": 72.6300,
+      "stock": [
+        { "item": "JACKET", "quantity": 40 }
+      ]
+    }
+  ],
+  "shelters": [
+    {
+      "name": "Night Shelter A",
+      "lat": 23.2000,
+      "lon": 72.6700,
+      "requests": [
+        { "item": "BLANKET", "requested": 80, "priority": 3 }
+      ]
+    },
+    {
+      "name": "Community Shelter B",
+      "lat": 23.2400,
+      "lon": 72.6100,
+      "requests": [
+        { "item": "BLANKET", "requested": 50, "priority": 1 }
+      ]
+    },
+    {
+      "name": "Temporary Shelter C",
+      "lat": 23.2600,
+      "lon": 72.6600,
+      "requests": [
+        { "item": "JACKET", "requested": 25, "priority": 2 }
+      ]
+    }
+  ]
+}
