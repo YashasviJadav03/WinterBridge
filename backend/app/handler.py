@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 from app.auth import AuthError, extract_actor, require_role
+from app.metrics import emit_emf, log_structured
 from app.mutations import (
     add_stock,
     cancel_delivery,
@@ -25,8 +29,11 @@ from app.store import (
     count_events,
     get_ddb_client,
     get_item,
+    get_table_name,
+    get_workspace_pk,
     query_events_page,
     query_prefix,
+    serialize_item,
     to_json_safe,
 )
 from app.validate import (
@@ -104,6 +111,30 @@ def _get_header(event: dict[str, Any], name: str) -> str | None:
         if k.lower() == target and v is not None:
             return str(v).strip()
     return None
+
+
+def _fetch_open_meteo_low(lat: Any, lon: Any) -> tuple[Decimal, str]:
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={float(lat)}&longitude={float(lon)}"
+        "&daily=temperature_2m_min&forecast_days=1&timezone=UTC"
+    )
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    daily = payload.get("daily") or {}
+    temps = daily.get("temperature_2m_min") or []
+    dates = daily.get("time") or []
+    if not temps or not dates:
+        raise ApiError(502, "WEATHER_UNAVAILABLE", "Open-Meteo returned no daily forecast.")
+    return Decimal(str(round(float(temps[0]), 1))), str(dates[0])
+
+
+def _suggested_priority_from_temp(low_c: Decimal) -> int:
+    if low_c <= Decimal("10"):
+        return 3
+    if low_c <= Decimal("15"):
+        return 2
+    return 1
 
 
 def _build_overview(ddb: Any, actor_sub: str, actor_role: str) -> dict[str, Any]:
@@ -364,10 +395,43 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             if not isinstance(row_id, str) or not row_id.strip():
                 raise ApiError(400, "VALIDATION", "rowId is required.")
             qty = validate_int(body.get("qty"), "qty", min_value=1)
-            status, delivery_data, _ = claim_delivery(
-                client, actor, idem_key, row_id.strip(), qty
-            )
-            return _response(status, {"data": delivery_data})
+            t0 = time.perf_counter()
+            try:
+                status, delivery_data, retries = claim_delivery(
+                    client, actor, idem_key, row_id.strip(), qty
+                )
+                metrics_list: list[tuple[str, float | int, str]] = [("ClaimSuccess", 1, "Count")]
+                if retries > 0:
+                    metrics_list.append(("TransactionRetry", retries, "Count"))
+                emit_emf("api", metrics_list, fields={"requestId": request_id})
+                log_structured(request_id, "Claim", f"HTTP_{status}", (time.perf_counter() - t0) * 1000.0)
+                return _response(status, {"data": delivery_data})
+            except ApiError as exc:
+                if exc.status_code == 409:
+                    emit_emf("api", [("ClaimConflict", 1, "Count")], fields={"requestId": request_id, "code": exc.code})
+                log_structured(request_id, "Claim", exc.code, (time.perf_counter() - t0) * 1000.0)
+                raise
+
+        if method == "POST" and path == "/weather/refresh":
+            require_role(actor, ("coordinator",))
+            shelters = query_prefix(client, "SHELTER#", consistent=True)
+            now_iso = _utc_now_iso()
+            results = []
+            for s in sorted(shelters, key=lambda x: x["id"]):
+                low_c, forecast_date = _fetch_open_meteo_low(s["lat"], s["lon"])
+                weather_item = {
+                    "PK": get_workspace_pk(),
+                    "SK": f"WEATHER#{s['id']}",
+                    "shelterId": s["id"],
+                    "lowC": low_c,
+                    "forecastDate": forecast_date,
+                    "fetchedAt": now_iso,
+                    "source": "Open-Meteo",
+                    "suggestedPriority": _suggested_priority_from_temp(low_c),
+                }
+                client.put_item(TableName=get_table_name(), Item=serialize_item(weather_item))
+                results.append({k: v for k, v in weather_item.items() if k not in ("PK", "SK")})
+            return _response(200, {"data": results})
 
         pickup_match = re.fullmatch(r"/deliveries/([^/]+)/pickup", path)
         if method == "POST" and pickup_match:

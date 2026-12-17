@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.metrics import emit_emf
 from app.planner import recompute_and_store_plan
 from app.store import get_ddb_client
 
@@ -34,7 +35,17 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
 
     client = ddb or get_ddb_client()
     try:
-        recompute_and_store_plan(client, newest_event_created_at=newest_created_at)
+        plan_item, timings = recompute_and_store_plan(
+            client, newest_event_created_at=newest_created_at
+        )
+        emit_emf(
+            "planner",
+            [
+                ("PlanLagMs", timings["lagMs"], "Milliseconds"),
+                ("PlanDurationMs", timings["durationMs"], "Milliseconds"),
+            ],
+            fields={"planId": plan_item["planId"]},
+        )
         return {"batchItemFailures": []}
     except Exception:
         first_seq = None
