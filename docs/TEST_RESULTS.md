@@ -14,8 +14,21 @@
 - **Frontend unit tests** (`npm --prefix frontend test`): **2 passed, 0 failed** (`src/api/client.test.ts`: error message mapping, Cognito role extraction)
 - **Frontend production build** (`npm --prefix frontend run build`): `tsc -b && vite build` succeeded (`dist/assets/index-Khtqdefa.js`, `dist/assets/index-Bncdvwt7.css`, `dist/index.html`)
 
+## Measured Live AWS Results (`ap-southeast-2`, 2026-12-17/18 IST)
+
+- **Smoke test** (`python3 scripts/smoke.py`):
+  - `GET /health` → `200`
+  - `GET /overview` (no token) → `401`
+  - `GET /overview` (coordinator) → `200`
+  - `GET /overview` (volunteer) → `200`
+- **Stream-triggered planner on synthetic seed** (`python3 scripts/seed.py` → `GET /plan`):
+  - `planId`: `p000010`, `status`: `READY` (`basedOnEventCount: 10`, `currentEventCount: 10`)
+  - Allocations: `c01 -> s01` (`80 BLANKET`, `3.02 km`), `c02 -> s03` (`25 JACKET`, `3.26 km`), `c01 -> s02` (`20 BLANKET`, `4.65 km`), `unmet: 30 BLANKET` at `s02`, `plannedUnits: 125`, `unitDistanceKm: 416.1`
+- **Live concurrency race** (`python3 scripts/race.py`, `ap-southeast-2`):
+  - 2-way same-row race: `1` winner (`201`), `1` conflict (`409`), `0` other, `p50: 250.44 ms`, `oversellCount: 0`
+  - 20-way same-row race: `1` winner (`201`), `8` conflicts (`409`), `11` other (`429`/`503` contention/throttling), `p50: 85.91 ms`, `p95: 1575.37 ms`, `oversellCount: 0`
+  - Distinct rows sharing one centre: `[201, 201]` (both succeeded), conservation equation verified after every trial.
+
 ## Pending Live AWS Measurements
-- Live 2-way and 20-way `scripts/race.py` results (region, trials, conflicts, retries, oversell count, p50/p95 latency)
-- Stream recovery latency and `scripts/chaos.sh` catch-up time
-- Live `scripts/metrics.py` planner vs FCFS snapshot comparison
-- `sam validate --lint` and `sam deploy` output
+- `scripts/chaos.sh` catch-up time after planner restore
+- Clean-seed `scripts/metrics.py` planner vs FCFS snapshot comparison (after `reset.py` + `seed.py` before recording)
