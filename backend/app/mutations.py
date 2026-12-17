@@ -287,11 +287,148 @@ def upsert_request(
         raise ApiError(409, "BELOW_DELIVERED", "Requested quantity cannot be below delivered units.")
 
     if requested < committed + delivered:
-        raise ApiError(
-            409,
-            "NEEDS_REDIRECT",
-            "Demand cut below commitments will be handled with release/redirect in Phase 5.",
+        deliveries = query_prefix(ddb, "DELIVERY#", consistent=True)
+        matching = [
+            d
+            for d in deliveries
+            if d.get("shelterId") == shelter_id and d.get("item") == item
+        ]
+        claimed = sorted(
+            [d for d in matching if d.get("status") == "CLAIMED"],
+            key=lambda d: (str(d.get("createdAt", "")), str(d.get("id", ""))),
+            reverse=True,
         )
+        picked_up = [d for d in matching if d.get("status") == "PICKED_UP"]
+
+        to_release: list[dict[str, Any]] = []
+        released_qty = 0
+        for d in claimed:
+            if (committed - released_qty) + delivered <= requested:
+                break
+            to_release.append(d)
+            released_qty += int(d["qty"])
+
+        if (committed - released_qty) + delivered > requested:
+            raise ApiError(
+                409,
+                "NEEDS_REDIRECT",
+                "Some goods are already on the way. Redirect them first.",
+                details={
+                    "deliveries": [
+                        {"id": d["id"], "qty": int(d["qty"]), "centerId": d["centerId"]}
+                        for d in picked_up
+                    ]
+                },
+            )
+
+        if len(to_release) > 20:
+            raise ApiError(
+                409,
+                "TOO_MANY_RELEASES",
+                "More than 20 claimed deliveries would need to be released.",
+            )
+
+        new_committed = committed - released_qty
+        new_outstanding = requested - new_committed - delivered
+
+        # Aggregate stock deltas per (centerId, item) so no STOCK item appears twice
+        stock_deltas: dict[str, int] = {}
+        for d in to_release:
+            cid = str(d["centerId"])
+            stock_deltas[cid] = stock_deltas.get(cid, 0) + int(d["qty"])
+
+        tx = [
+            {
+                "Update": {
+                    "TableName": table,
+                    "Key": serialize_item({"PK": pk, "SK": sk}),
+                    "UpdateExpression": (
+                        "SET #requested = :req, #priority = :prio, "
+                        "#committed = #committed - :relQty, #outstanding = :out, "
+                        "#version = #version + :one"
+                    ),
+                    "ConditionExpression": "#version = :expected AND #committed >= :relQty",
+                    "ExpressionAttributeNames": {
+                        "#requested": "requested",
+                        "#priority": "priority",
+                        "#committed": "committed",
+                        "#outstanding": "outstanding",
+                        "#version": "version",
+                    },
+                    "ExpressionAttributeValues": serialize_item(
+                        {
+                            ":req": requested,
+                            ":prio": priority,
+                            ":relQty": released_qty,
+                            ":out": new_outstanding,
+                            ":one": 1,
+                            ":expected": expected_version,
+                        }
+                    ),
+                }
+            }
+        ]
+        for d in to_release:
+            tx.append(
+                {
+                    "Update": {
+                        "TableName": table,
+                        "Key": serialize_item({"PK": pk, "SK": f"DELIVERY#{d['id']}"}),
+                        "UpdateExpression": (
+                            "SET #status = :cancelled, #cancelReason = :reason, "
+                            "#version = #version + :one, #updatedAt = :now"
+                        ),
+                        "ConditionExpression": "#status = :claimed",
+                        "ExpressionAttributeNames": {
+                            "#status": "status",
+                            "#cancelReason": "cancelReason",
+                            "#version": "version",
+                            "#updatedAt": "updatedAt",
+                        },
+                        "ExpressionAttributeValues": serialize_item(
+                            {
+                                ":cancelled": "CANCELLED",
+                                ":reason": "DEMAND_REDUCED",
+                                ":claimed": "CLAIMED",
+                                ":one": 1,
+                                ":now": now,
+                            }
+                        ),
+                    }
+                }
+            )
+        for cid, delta in sorted(stock_deltas.items()):
+            tx.append(
+                {
+                    "Update": {
+                        "TableName": table,
+                        "Key": serialize_item({"PK": pk, "SK": f"STOCK#{cid}#{item}"}),
+                        "UpdateExpression": "SET #reserved = #reserved - :q, #available = #available + :q",
+                        "ConditionExpression": "#reserved >= :q",
+                        "ExpressionAttributeNames": {"#reserved": "reserved", "#available": "available"},
+                        "ExpressionAttributeValues": serialize_item({":q": delta}),
+                    }
+                }
+            )
+        tx.append(
+            build_event_put(
+                "DeliveriesReleased",
+                actor.sub,
+                f"{shelter_id}#{item}",
+                {
+                    "shelterId": shelter_id,
+                    "item": item,
+                    "requested": requested,
+                    "releasedIds": [d["id"] for d in to_release],
+                    "releasedQty": released_qty,
+                },
+                created_at=now,
+            )
+        )
+        _run_transaction(ddb, tx, conflict_code="VERSION_CONFLICT")
+        updated = get_item(ddb, sk, consistent=True)
+        assert updated is not None
+        return updated
 
     new_outstanding = requested - committed - delivered
     tx = [
@@ -757,6 +894,116 @@ def cancel_delivery(
         ),
     ]
     _run_transaction(ddb, tx, conflict_code="STATE_CONFLICT")
+    updated = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+    assert updated is not None
+    return updated
+
+
+def redirect_delivery(
+    ddb: Any, actor: Actor, delivery_id: str, to_shelter_id: str
+) -> dict[str, Any]:
+    """Redirect a PICKED_UP delivery to another shelter with sufficient outstanding demand."""
+    delivery = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+    if not delivery:
+        raise ApiError(404, "NOT_FOUND", f"Delivery {delivery_id} not found.")
+    if delivery.get("status") != "PICKED_UP":
+        raise ApiError(409, "STATE_CONFLICT", "Only PICKED_UP deliveries can be redirected.")
+
+    from_shelter_id = str(delivery["shelterId"])
+    if to_shelter_id == from_shelter_id:
+        raise ApiError(400, "VALIDATION", "Target shelter must differ from current shelter.")
+
+    target_shelter = get_item(ddb, f"SHELTER#{to_shelter_id}", consistent=True)
+    if not target_shelter:
+        raise ApiError(404, "NOT_FOUND", f"Target shelter {to_shelter_id} not found.")
+
+    item = str(delivery["item"])
+    qty = int(delivery["qty"])
+    target_req = get_item(ddb, f"REQ#{to_shelter_id}#{item}", consistent=True)
+    if not target_req:
+        raise ApiError(404, "NOT_FOUND", f"Target shelter {to_shelter_id} has no {item} request.")
+    if int(target_req.get("outstanding", 0)) < qty:
+        raise ApiError(409, "DEMAND_CONFLICT", "Target shelter outstanding demand is less than delivery quantity.")
+
+    now = utc_now_iso()
+    table = get_table_name()
+    pk = get_workspace_pk()
+
+    tx = [
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"REQ#{from_shelter_id}#{item}"}),
+                "UpdateExpression": (
+                    "SET #committed = #committed - :q, #outstanding = #outstanding + :q, #version = #version + :one"
+                ),
+                "ConditionExpression": "#committed >= :q",
+                "ExpressionAttributeNames": {
+                    "#committed": "committed",
+                    "#outstanding": "outstanding",
+                    "#version": "version",
+                },
+                "ExpressionAttributeValues": serialize_item({":q": qty, ":one": 1}),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"REQ#{to_shelter_id}#{item}"}),
+                "UpdateExpression": (
+                    "SET #committed = #committed + :q, #outstanding = #outstanding - :q, #version = #version + :one"
+                ),
+                "ConditionExpression": "#outstanding >= :q",
+                "ExpressionAttributeNames": {
+                    "#committed": "committed",
+                    "#outstanding": "outstanding",
+                    "#version": "version",
+                },
+                "ExpressionAttributeValues": serialize_item({":q": qty, ":one": 1}),
+            }
+        },
+        {
+            "Update": {
+                "TableName": table,
+                "Key": serialize_item({"PK": pk, "SK": f"DELIVERY#{delivery_id}"}),
+                "UpdateExpression": (
+                    "SET #shelterId = :to, #redirectedFrom = :from, "
+                    "#version = #version + :one, #updatedAt = :now"
+                ),
+                "ConditionExpression": "#status = :picked AND #shelterId = :from",
+                "ExpressionAttributeNames": {
+                    "#shelterId": "shelterId",
+                    "#redirectedFrom": "redirectedFrom",
+                    "#version": "version",
+                    "#updatedAt": "updatedAt",
+                    "#status": "status",
+                },
+                "ExpressionAttributeValues": serialize_item(
+                    {
+                        ":to": to_shelter_id,
+                        ":from": from_shelter_id,
+                        ":picked": "PICKED_UP",
+                        ":one": 1,
+                        ":now": now,
+                    }
+                ),
+            }
+        },
+        build_event_put(
+            "DeliveryRedirected",
+            actor.sub,
+            delivery_id,
+            {
+                "deliveryId": delivery_id,
+                "fromShelterId": from_shelter_id,
+                "toShelterId": to_shelter_id,
+                "item": item,
+                "qty": qty,
+            },
+            created_at=now,
+        ),
+    ]
+    _run_transaction(ddb, tx, conflict_code="DEMAND_CONFLICT")
     updated = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
     assert updated is not None
     return updated

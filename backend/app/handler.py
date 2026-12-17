@@ -17,6 +17,7 @@ from app.mutations import (
     create_center,
     create_shelter,
     pickup_delivery,
+    redirect_delivery,
     upsert_request,
 )
 from app.planner import recompute_and_store_plan
@@ -391,6 +392,15 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             if raw_reason is not None:
                 reason = validate_name(raw_reason, field="reason")
             updated = cancel_delivery(client, actor, cancel_match.group(1), reason=reason)
+            out = {k: v for k, v in updated.items() if k not in ("PK", "SK")}
+            return _response(200, {"data": out})
+
+        redirect_match = re.fullmatch(r"/deliveries/([^/]+)/redirect", path)
+        if method == "POST" and redirect_match:
+            require_role(actor, ("coordinator",))
+            body = _parse_json_body(event)
+            to_shelter_id = validate_name(body.get("toShelterId"), field="toShelterId")
+            updated = redirect_delivery(client, actor, redirect_match.group(1), to_shelter_id)
             out = {k: v for k, v in updated.items() if k not in ("PK", "SK")}
             return _response(200, {"data": out})
 
