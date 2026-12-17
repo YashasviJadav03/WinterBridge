@@ -132,12 +132,24 @@ Resources:
                 - dynamodb:ConditionCheckItem
               Resource: !GetAtt ReliefTable.Arn
       Events:
-        Proxy:
+        ProxyGet:
           Type: HttpApi
           Properties:
             ApiId: !Ref ReliefApi
             Path: "/{proxy+}"
-            Method: ANY
+            Method: GET
+        ProxyPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReliefApi
+            Path: "/{proxy+}"
+            Method: POST
+        ProxyPut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReliefApi
+            Path: "/{proxy+}"
+            Method: PUT
         Health:
           Type: HttpApi
           Properties:
