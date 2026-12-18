@@ -41,6 +41,8 @@ Resources:
           KeyType: RANGE
       StreamSpecification:
         StreamViewType: NEW_IMAGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       TimeToLiveSpecification:
         AttributeName: expiresAt
         Enabled: true
@@ -85,6 +87,12 @@ Resources:
       GroupName: volunteer
       UserPoolId: !Ref UserPool
 
+  ViewerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: viewer
+      UserPoolId: !Ref UserPool
+
   ReliefApi:
     Type: AWS::Serverless::HttpApi
     Properties:
@@ -102,8 +110,8 @@ Resources:
           - PUT
           - OPTIONS
       DefaultRouteSettings:
-        ThrottlingBurstLimit: 50
-        ThrottlingRateLimit: 25
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
       Auth:
         DefaultAuthorizer: CognitoJwt
         Authorizers:

@@ -1,5 +1,5 @@
 export type ItemType = 'BLANKET' | 'JACKET';
-export type UserRole = 'coordinator' | 'volunteer';
+export type UserRole = 'coordinator' | 'volunteer' | 'viewer';
 export type PlanStatus = 'READY' | 'UPDATING' | 'EMPTY';
 export type DeliveryStatus = 'CLAIMED' | 'PICKED_UP' | 'DELIVERED' | 'CANCELLED';
 
@@ -108,6 +108,7 @@ export interface Delivery {
 
 export interface LedgerEntry extends StockRecord {
   centerName: string;
+  invariantOk?: boolean;
 }
 
 export interface OverviewData {

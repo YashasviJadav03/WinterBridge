@@ -171,6 +171,13 @@ def _build_overview(ddb: Any, actor_sub: str, actor_role: str) -> dict[str, Any]
             "reserved": int(st.get("reserved", 0)),
             "inTransit": int(st.get("inTransit", 0)),
             "delivered": int(st.get("delivered", 0)),
+            "invariantOk": (
+                int(st.get("received", 0))
+                == int(st.get("available", 0))
+                + int(st.get("reserved", 0))
+                + int(st.get("inTransit", 0))
+                + int(st.get("delivered", 0))
+            ),
         }
         for st in sorted(stocks, key=lambda x: (x["centerId"], x["item"]))
     ]
@@ -232,11 +239,11 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
         client = ddb or get_ddb_client()
 
         if method == "GET" and path == "/overview":
-            require_role(actor, ("coordinator", "volunteer"))
+            require_role(actor, ("coordinator", "volunteer", "viewer"))
             return _response(200, {"data": _build_overview(client, actor.sub, actor.role)})
 
         if method == "GET" and path == "/centers":
-            require_role(actor, ("coordinator", "volunteer"))
+            require_role(actor, ("coordinator", "volunteer", "viewer"))
             centers = query_prefix(client, "CENTER#", consistent=True)
             stocks = query_prefix(client, "STOCK#", consistent=True)
             by_center: dict[str, list[dict[str, Any]]] = {}
@@ -275,7 +282,7 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             return _response(200, {"data": out})
 
         if method == "GET" and path == "/shelters":
-            require_role(actor, ("coordinator", "volunteer"))
+            require_role(actor, ("coordinator", "volunteer", "viewer"))
             shelters = query_prefix(client, "SHELTER#", consistent=True)
             requests = query_prefix(client, "REQ#", consistent=True)
             weathers = {w["SK"].split("#", 1)[1]: w for w in query_prefix(client, "WEATHER#", consistent=True)}
@@ -320,7 +327,7 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             return _response(200, {"data": out})
 
         if method == "GET" and path == "/plan":
-            require_role(actor, ("coordinator", "volunteer"))
+            require_role(actor, ("coordinator", "volunteer", "viewer"))
             plan = get_item(client, "PLAN#CURRENT", consistent=True)
             current_events = count_events(client, consistent=True)
             if plan is None:
@@ -381,7 +388,7 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             )
 
         if method == "GET" and path == "/deliveries":
-            require_role(actor, ("coordinator", "volunteer"))
+            require_role(actor, ("coordinator", "volunteer", "viewer"))
             deliveries = query_prefix(client, "DELIVERY#", consistent=True)
             if actor.role == "volunteer":
                 deliveries = [d for d in deliveries if d.get("volunteerSub") == actor.sub]
@@ -475,7 +482,7 @@ def handler(event: dict[str, Any], context: Any = None, ddb: Any = None) -> dict
             return _response(200, {"data": out})
 
         if method == "GET" and path == "/events":
-            require_role(actor, ("coordinator",))
+            require_role(actor, ("coordinator", "viewer"))
             params = event.get("queryStringParameters") or {}
             raw_limit = params.get("limit", "30")
             try:

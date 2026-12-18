@@ -55,6 +55,8 @@ def extract_actor(event: dict[str, Any]) -> Actor:
         role = "coordinator"
     elif "volunteer" in groups:
         role = "volunteer"
+    elif "viewer" in groups:
+        role = "viewer"
     else:
         raise AuthError(403, "FORBIDDEN", "User does not belong to an authorized role.")
 

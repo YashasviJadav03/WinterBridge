@@ -26,25 +26,30 @@ export function LedgerBars({ ledger }: { ledger: LedgerEntry[] }) {
           const total = Math.max(1, row.received);
           const pct = (n: number) => `${(n / total) * 100}%`;
           const balanced =
+            row.invariantOk ??
             row.received === row.available + row.reserved + row.inTransit + row.delivered;
 
           return (
             <div key={`${row.centerId}-${row.item}`} className="space-y-1">
-              <div className="flex flex-wrap justify-between text-sm gap-2">
+              <div className="flex flex-wrap justify-between items-center text-sm gap-2">
                 <span className="font-medium">
                   {row.centerId.toUpperCase()} {row.centerName} · {row.item}
                 </span>
-                <span className="font-mono text-xs text-slate-700">
-                  {row.received} = {row.available} + {row.reserved} + {row.inTransit} +{' '}
-                  {row.delivered}{' '}
-                  <span
-                    className={
-                      balanced ? 'text-[#18794E] font-semibold' : 'text-[#B42318] font-semibold'
-                    }
-                  >
-                    {balanced ? 'Balanced' : 'Mismatch'}
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs text-slate-700">
+                    {row.received} = {row.available} + {row.reserved} + {row.inTransit} +{' '}
+                    {row.delivered}
                   </span>
-                </span>
+                  <span
+                    className={`text-xs px-2 py-0.5 rounded font-semibold ${
+                      balanced
+                        ? 'bg-emerald-50 text-[#18794E] border border-emerald-200'
+                        : 'bg-[#FEE4E2] text-[#B42318] border border-red-200'
+                    }`}
+                  >
+                    {balanced ? 'Ledger balanced' : 'Mismatch'}
+                  </span>
+                </div>
               </div>
               <div
                 className="h-3 w-full rounded bg-slate-100 overflow-hidden flex"

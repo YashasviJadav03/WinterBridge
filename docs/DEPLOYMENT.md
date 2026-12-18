@@ -1,8 +1,8 @@
 # WinterBridge Deployment & Verification Commands
 
 ## Prerequisites
-- Python 3.12 (or 3.10+ locally for unit tests)
-- AWS CLI v2 configured (`aws sts get-caller-identity` and `aws configure get region` -> `ap-south-1`)
+- Python 3.13 (or 3.10+ locally for unit tests)
+- AWS CLI v2 (or AWS CloudShell in `ap-southeast-2`)
 - AWS SAM CLI (`sam --version`)
 - Node LTS + npm
 
@@ -12,24 +12,35 @@ sam validate --lint
 sam build
 ```
 
-## 2. Deploy
+## 2. Deploy (`ap-southeast-2`)
 ```bash
-sam deploy --guided --stack-name winterbridge-dev --region ap-south-1 --capabilities CAPABILITY_IAM
-```
-After creating the Amplify app, redeploy with `WebOrigin` set to the exact HTTPS Amplify URL:
-```bash
-sam deploy --stack-name winterbridge-dev --region ap-south-1 --capabilities CAPABILITY_IAM \
-  --parameter-overrides WebOrigin=https://<your-amplify-domain> DevOrigin=http://localhost:5173
+sam deploy --stack-name winterbridge-dev --region ap-southeast-2 --capabilities CAPABILITY_IAM --resolve-s3 \
+  --parameter-overrides WebOrigin=https://winterbridge.amplify.app DevOrigin=http://localhost:5173
 ```
 
 ## 3. Create Cognito Users
-Set `COORD_PW`, `VOLUNTEER1_PW`, `VOLUNTEER2_PW` in your shell environment (never commit them), then run:
+Set `COORD_PW`, `VOLUNTEER1_PW`, `VOLUNTEER2_PW`, and `VIEWER_PW` in your shell environment (never commit them), then run:
 ```bash
 bash scripts/create_users.sh
 ```
 
-## 4. Run Phase 1 Smoke Test
-Export `API_URL`, `USER_POOL_ID`, `TEST_CLIENT_ID`, `COORD_PW`, `VOLUNTEER1_PW` from stack outputs, then run:
+## 4. Smoke Test & Seed Synthetic Data
+Export `API_URL`, `USER_POOL_ID`, `WEB_CLIENT_ID`, `TEST_CLIENT_ID`, and user passwords from stack outputs, then run:
 ```bash
-python scripts/smoke.py
+python3 scripts/smoke.py
+python3 scripts/seed.py
+```
+
+## 5. Live Concurrency, Soak, Metrics & Chaos Verification
+```bash
+python3 scripts/race.py
+python3 scripts/soak.py
+python3 scripts/metrics.py
+bash scripts/chaos.sh
+```
+
+## 6. Clean Reset Before Final Demo Recording (Never Run During Judging)
+```bash
+python3 scripts/reset.py --stack winterbridge-dev --region ap-southeast-2 --confirm
+python3 scripts/seed.py
 ```

@@ -19,6 +19,8 @@ const PRIO_GROUPS: Array<{ priority: 3 | 2 | 1; label: string }> = [
 export function DispatchPage() {
   const { role } = useAuth();
   const isCoordinator = role === 'coordinator';
+  const isVolunteer = role === 'volunteer';
+  const canReadEvents = role === 'coordinator' || role === 'viewer';
   const qc = useQueryClient();
   const { getKey, clearKey } = useClaimKeys();
   const [notice, setNotice] = useState<string | null>(null);
@@ -29,7 +31,7 @@ export function DispatchPage() {
   const eventsQ = useQuery({
     queryKey: ['events'],
     queryFn: () => api.events(15),
-    enabled: isCoordinator,
+    enabled: canReadEvents,
     refetchInterval: 12000,
   });
 
@@ -147,7 +149,7 @@ export function DispatchPage() {
                           {row.qty} {row.item} · {row.centerId.toUpperCase()} → {row.shelterId.toUpperCase()}
                         </div>
                         <p className="text-sm text-slate-700">{row.reason}</p>
-                        {!isCoordinator && (
+                        {isVolunteer && (
                           <button
                             type="button"
                             disabled={claimM.isPending}
@@ -210,7 +212,7 @@ export function DispatchPage() {
               )}
             </section>
 
-            {isCoordinator && (
+            {canReadEvents && (
               <section className="space-y-2">
                 <h2 className="text-base font-semibold text-[#182B3A]">Recent events</h2>
                 <EventTimeline events={eventsQ.data?.items ?? []} />

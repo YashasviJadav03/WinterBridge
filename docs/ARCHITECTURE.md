@@ -7,7 +7,7 @@ Coordinator / Volunteer Browser          Cognito User Pool (WebClient + TestClie
                              | HTTPS + Bearer token
                  API Gateway HTTP API (JWT authorizer, throttled)
                              |
-                     API Lambda (Python 3.12)
+                     API Lambda (Python 3.13)
                              | one TransactWriteItems per mutation
                              | (stock + request + delivery + event [+ idempotency])
               DynamoDB (single table, on-demand, Streams NEW_IMAGE)

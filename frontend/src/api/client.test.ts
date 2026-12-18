@@ -37,9 +37,10 @@ describe('API error mapping', () => {
 });
 
 describe('Role extraction from Cognito groups', () => {
-  it('extracts coordinator or volunteer', () => {
+  it('extracts coordinator, volunteer, or viewer', () => {
     expect(extractRoleFromGroups(['coordinator'])).toBe('coordinator');
     expect(extractRoleFromGroups(['volunteer'])).toBe('volunteer');
+    expect(extractRoleFromGroups(['viewer'])).toBe('viewer');
     expect(extractRoleFromGroups([])).toBeNull();
   });
 });

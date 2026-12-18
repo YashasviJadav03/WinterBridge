@@ -26,10 +26,16 @@ export function Layout({ title, children }: { title: string; children: ReactNode
           { to: '/network', label: 'Network' },
           { to: '/events', label: 'Events' },
         ]
-      : [
-          { to: '/volunteer', label: 'Volunteer' },
-          { to: '/overview', label: 'Overview' },
-        ];
+      : role === 'viewer'
+        ? [
+            { to: '/overview', label: 'Overview' },
+            { to: '/dispatch', label: 'Dispatch' },
+            { to: '/events', label: 'Events' },
+          ]
+        : [
+            { to: '/volunteer', label: 'Volunteer' },
+            { to: '/overview', label: 'Overview' },
+          ];
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-[#F5F7FA]">

@@ -51,6 +51,7 @@ export function extractRoleFromGroups(groups: unknown): UserRole | null {
   if (Array.isArray(groups)) {
     if (groups.includes('coordinator')) return 'coordinator';
     if (groups.includes('volunteer')) return 'volunteer';
+    if (groups.includes('viewer')) return 'viewer';
   }
   return null;
 }

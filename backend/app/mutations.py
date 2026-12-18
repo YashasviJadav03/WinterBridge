@@ -670,8 +670,14 @@ def claim_delivery(
                 retries += 1
                 sleep_fn(random.uniform(0.0, min(0.4, 0.025 * (2**attempt))))
                 continue
+            existing_delivery = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+            if existing_delivery is not None:
+                raise ApiError(409, "ALREADY_CLAIMED", "This plan row was already claimed.")
             raise ApiError(503, "RETRY_LATER", "Busy right now. Try again.")
 
+    existing_delivery = get_item(ddb, f"DELIVERY#{delivery_id}", consistent=True)
+    if existing_delivery is not None:
+        raise ApiError(409, "ALREADY_CLAIMED", "This plan row was already claimed.")
     raise ApiError(503, "RETRY_LATER", "Busy right now. Try again.")
 
 

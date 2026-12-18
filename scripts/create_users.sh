@@ -45,5 +45,8 @@ create_user() {
 create_user "${COORD_EMAIL:-coord@example.com}" "$COORD_PW" "coordinator"
 create_user "${VOLUNTEER1_EMAIL:-volunteer1@example.com}" "$VOLUNTEER1_PW" "volunteer"
 create_user "${VOLUNTEER2_EMAIL:-volunteer2@example.com}" "$VOLUNTEER2_PW" "volunteer"
+if [ -n "${VIEWER_PW:-}" ]; then
+  create_user "${VIEWER_EMAIL:-viewer@example.com}" "$VIEWER_PW" "viewer"
+fi
 
-echo "Created/updated coordinator and two volunteer users in pool $POOL"
+echo "Created/updated users in pool $POOL"

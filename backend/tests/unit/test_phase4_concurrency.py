@@ -204,3 +204,69 @@ def test_lifecycle_pickup_complete_cancel_and_ownership(monkeypatch) -> None:
     assert json.loads(r_repeat["body"])["data"]["status"] == "PICKED_UP"
     assert r_cancel_picked["statusCode"] == 409
     assert json.loads(r_cancel_picked["body"])["error"]["code"] == "STATE_CONFLICT"
+
+
+def test_claim_retries_exhausted_returns_409_if_delivery_exists(monkeypatch) -> None:
+    monkeypatch.setenv("TABLE_NAME", "WinterBridgeTable")
+    monkeypatch.setenv("WORKSPACE_ID", "demo")
+    ddb = boto3.client("dynamodb", region_name="ap-southeast-2")
+    stubber = Stubber(ddb)
+
+    stubber.add_response("get_item", {})  # IDEMP miss
+    stubber.add_response("get_item", {"Item": _plan_item()})
+    for _ in range(4):
+        stubber.add_client_error(
+            "transact_write_items",
+            service_error_code="TransactionCanceledException",
+            service_message="Conflict",
+            modeled_fields={"CancellationReasons": [{"Code": "TransactionConflict"}]},
+        )
+    stubber.add_response(
+        "get_item",
+        {"Item": serialize_item({"PK": "WS#demo", "SK": "DELIVERY#d-123", "id": "d-123", "status": "CLAIMED"})},
+    )
+
+    actor = Actor(sub="vol-2", role="volunteer", groups=("volunteer",))
+    with stubber:
+        try:
+            claim_delivery(ddb, actor, "key-exhaust", "c01.s01.BLANKET", 80, sleep_fn=lambda _: None)
+            assert False, "Expected 409 ALREADY_CLAIMED"
+        except ApiError as exc:
+            assert exc.status_code == 409
+            assert exc.code == "ALREADY_CLAIMED"
+
+
+def test_viewer_role_read_only_enforcement(monkeypatch) -> None:
+    monkeypatch.setenv("TABLE_NAME", "WinterBridgeTable")
+    monkeypatch.setenv("WORKSPACE_ID", "demo")
+    ddb = boto3.client("dynamodb", region_name="ap-southeast-2")
+    stubber = Stubber(ddb)
+    stubber.add_response("query", {"Items": []})
+    stubber.add_response("query", {"Items": []})
+
+    ev_get = {
+        "version": "2.0",
+        "rawPath": "/centers",
+        "requestContext": {
+            "requestId": "r-v1",
+            "http": {"method": "GET", "path": "/centers"},
+            "authorizer": {"jwt": {"claims": {"sub": "viewer-1", "cognito:groups": ["viewer"]}}},
+        },
+    }
+    ev_post = {
+        "version": "2.0",
+        "rawPath": "/centers",
+        "body": json.dumps({"name": "C", "lat": 23.2, "lon": 72.6}),
+        "requestContext": {
+            "requestId": "r-v2",
+            "http": {"method": "POST", "path": "/centers"},
+            "authorizer": {"jwt": {"claims": {"sub": "viewer-1", "cognito:groups": ["viewer"]}}},
+        },
+    }
+
+    with stubber:
+        r_get = handler(ev_get, ddb=ddb)
+        r_post = handler(ev_post, ddb=ddb)
+
+    assert r_get["statusCode"] == 200
+    assert r_post["statusCode"] == 403

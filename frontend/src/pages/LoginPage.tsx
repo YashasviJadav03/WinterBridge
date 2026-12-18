@@ -12,7 +12,7 @@ export function LoginPage() {
 
   useEffect(() => {
     if (isAuthenticated && role) {
-      navigate(role === 'coordinator' ? '/overview' : '/volunteer', { replace: true });
+      navigate(role === 'volunteer' ? '/volunteer' : '/overview', { replace: true });
     }
   }, [isAuthenticated, role, navigate]);
 
@@ -22,7 +22,7 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       const role = await login(email.trim(), password);
-      navigate(role === 'coordinator' ? '/overview' : '/volunteer', { replace: true });
+      navigate(role === 'volunteer' ? '/volunteer' : '/overview', { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
