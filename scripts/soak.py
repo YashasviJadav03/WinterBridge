@@ -35,22 +35,38 @@ def main() -> int:
         region, pool_id, client_id, os.environ.get("VOLUNTEER2_EMAIL", "volunteer2@example.com"), os.environ["VOLUNTEER2_PW"]
     )
 
-    _, c_resp, _ = _api_call(
-        "POST", f"{api_url}/centers", coord_tok, {"name": "S-Soak-Centre", "lat": 23.22, "lon": 72.65}
-    )
-    cid = c_resp["data"]["id"]
+    _, existing_c, _ = _api_call("GET", f"{api_url}/centers", coord_tok)
+    soak_c = next((c for c in existing_c["data"] if c["name"] == "S-Soak-Centre"), None)
+    if soak_c:
+        cid = soak_c["id"]
+    else:
+        st, c_resp, _ = _api_call(
+            "POST", f"{api_url}/centers", coord_tok, {"name": "S-Soak-Centre", "lat": 23.22, "lon": 72.65}
+        )
+        assert "data" in c_resp, f"POST /centers failed ({st}): {c_resp}"
+        cid = c_resp["data"]["id"]
     _api_call("POST", f"{api_url}/centers/{cid}/stock", coord_tok, {"item": "BLANKET", "quantity": 200})
 
+    _, existing_s, _ = _api_call("GET", f"{api_url}/shelters", coord_tok)
     shelters: list[str] = []
     for i in range(3):
-        _, s_resp, _ = _api_call(
-            "POST", f"{api_url}/shelters", coord_tok, {"name": f"S-Soak-Shelter-{i+1}", "lat": 23.20 + i * 0.01, "lon": 72.67}
-        )
-        sid = s_resp["data"]["id"]
+        sname = f"S-Soak-Shelter-{i+1}"
+        found = next((s for s in existing_s["data"] if s["name"] == sname), None)
+        if found:
+            sid = found["id"]
+            existing_req = next((r for r in found.get("requests", []) if r["item"] == "BLANKET"), None)
+            ver = existing_req["version"] if existing_req else 0
+        else:
+            st, s_resp, _ = _api_call(
+                "POST", f"{api_url}/shelters", coord_tok, {"name": sname, "lat": 23.20 + i * 0.01, "lon": 72.67}
+            )
+            assert "data" in s_resp, f"POST /shelters failed ({st}): {s_resp}"
+            sid = s_resp["data"]["id"]
+            ver = 0
         shelters.append(sid)
         _api_call(
             "PUT", f"{api_url}/shelters/{sid}/requests/BLANKET", coord_tok,
-            {"requested": 40, "priority": 3, "expectedVersion": 0},
+            {"requested": 40, "priority": 3, "expectedVersion": ver},
         )
 
     counts = {"claims201": 0, "claims409": 0, "pickups": 0, "completes": 0, "cancels": 0, "errors5xx": 0}
