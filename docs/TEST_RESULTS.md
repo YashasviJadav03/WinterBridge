@@ -25,10 +25,14 @@ All results below are directly measured from local test runs or live AWS executi
   - `planId`: `p000010`, `status`: `READY` (`basedOnEventCount: 10`, `currentEventCount: 10`)
   - Allocations: `c01 -> s01` (`80 BLANKET`, `3.02 km`), `c02 -> s03` (`25 JACKET`, `3.26 km`), `c01 -> s02` (`20 BLANKET`, `4.65 km`), `unmet: 30 BLANKET` at `s02`, `plannedUnits: 125`, `unitDistanceKm: 416.1`
 - **Live concurrency race** (`python3 scripts/race.py`, `ap-southeast-2`):
-  - 2-way same-row race: `1` winner (`201`), `1` conflict (`409`), `0` other, `p50: 250.44 ms`, `oversellCount: 0`
-  - 20-way same-row race: `1` winner (`201`), `8` conflicts (`409`), `11` other (`429`/`503` contention/throttling), `p50: 85.91 ms`, `p95: 1575.37 ms`, `oversellCount: 0`
+  - 2-way same-row race: `1` winner (`201`), `1` conflict (`409`), `0` other, `p50: 217.59 ms`, `oversellCount: 0`
+  - 20-way same-row race: `1` winner (`201`), `8` conflicts (`409`), `11` other (`503`/`429` contention/throttling), `p50: 107.9 ms`, `p95: 1516.46 ms`, `oversellCount: 0`
   - Distinct rows sharing one centre: `[201, 201]` (both succeeded), conservation equation verified after every trial.
+- **Randomized live soak test** (`python3 scripts/soak.py`, 5 batches, `ap-southeast-2`):
+  - Operations: `4` claims (`201`), `5` conflicts (`409`), `2` pickups, `2` completes, `1` cancel, `0` 5xx errors
+  - Conservation verified after every batch (`oversellCount: 0`).
+- **Clean-seed planner vs FCFS snapshot** (`python3 scripts/metrics.py`, `ap-southeast-2`):
+  - `fulfilledUnits: 125`, `urgentUnitsFulfilled: 80`, `unmetUnits: 30`, `unitDistanceKm: 416.1` (straight-line Haversine proxy).
 
 ## Pending Live AWS Measurements
-- `scripts/chaos.sh` catch-up time after planner restore
-- Clean-seed `scripts/metrics.py` planner vs FCFS snapshot comparison (after `reset.py` + `seed.py` before recording)
+- `scripts/chaos.sh` catch-up time after planner restore (to be measured end-to-end before recording)
