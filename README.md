@@ -25,6 +25,20 @@ WinterBridge coordinates winter relief drives (blankets and jackets) across coll
 
 ## Architecture & AWS Services
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [template.yaml](template.yaml) (deployed in `ap-southeast-2`):
+
+```mermaid
+flowchart LR
+    UI["Amplify React SPA"] -->|JWT| Cognito["Cognito\n(coordinator / volunteer / viewer)"]
+    UI -->|Bearer Token| APIGW["API Gateway HTTP API\n(JWT Authorizer)"]
+    APIGW --> ApiFn["API Lambda\n(Python 3.13)"]
+    ApiFn -->|TransactWriteItems| DDB[("DynamoDB\nReliefTable + PITR")]
+    DDB -->|Stream: INSERT EVENT#| PlannerFn["Planner Lambda\n(Python 3.13)"]
+    PlannerFn -->|Conditional Put\nPLAN#CURRENT| DDB
+    PlannerFn -->|Failure| SQS["SQS DLQ"]
+    ApiFn --> CW["CloudWatch\nOpsDashboard & Alarm"]
+    PlannerFn --> CW
+```
+
 - **Amazon Cognito** (UserPool, `coordinator`, `volunteer`, and read-only `viewer` groups, `WebClient` + `TestClient`)
 - **Amazon API Gateway HTTP API** (JWT authorizer, throttling)
 - **AWS Lambda** (Python 3.13 + runtime `boto3`, API handler + Stream planner)
